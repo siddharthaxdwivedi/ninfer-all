@@ -63,9 +63,22 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v7
-        with:
-          repository: iamwavecut/ninfer-all
-          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Sync to upstream and apply local patches
+        shell: pwsh
+        run: |
+          $patches = Join-Path $env:RUNNER_TEMP 'patches'
+          New-Item -ItemType Directory -Force -Path $patches | Out-Null
+          if (Test-Path '.github/patches') { Copy-Item '.github/patches/*.patch' $patches }
+          git fetch --depth=1 "https://github.com/$env:UPSTREAM.git" "${{ needs.check.outputs.sha }}"
+          if ($LASTEXITCODE -ne 0) { git fetch --depth=1 "https://github.com/$env:UPSTREAM.git" master }
+          if ($LASTEXITCODE -ne 0) { throw 'could not fetch upstream' }
+          git reset --hard FETCH_HEAD
+          Get-ChildItem "$patches/*.patch" -ErrorAction SilentlyContinue | ForEach-Object {
+            git apply $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "patch $($_.Name) did not apply" }
+          }
+          git log --oneline -1
 
       - name: Install CUDA ${{ env.CUDA_VERSION }}
         env:
@@ -158,5 +171,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "auto-${{ needs.check.outputs.short }}" "ninfer-win-120a-${{ needs.check.outputs.short }}.zip" `
+            --repo "$env:GITHUB_REPOSITORY" `
             --title "NInfer auto-build ${{ needs.check.outputs.short }} (Win x64 sm_120a)" `
             --notes "Built from iamwavecut/ninfer-all@${{ needs.check.outputs.sha }} on $(Get-Date -Format u). RTX 5070 / sm_120a, CUDA $env:CUDA_VERSION."
