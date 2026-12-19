@@ -1,0 +1,162 @@
+name: Auto-build NInfer Windows (RTX 5070, sm_120a)
+
+# Watches iamwavecut/ninfer-all master. When a new commit lands, builds
+# ninfer-serve for sm_120a (RTX 50-series / 5070) on a Windows runner and
+# publishes it as a release tagged auto-<short-sha>.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Upstream ref to build (empty = master)'
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-build-windows-120a
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: iamwavecut/ninfer-all
+  CUDA_VERSION: '13.4.3'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      sha: ${{ steps.check.outputs.sha }}
+      short: ${{ steps.check.outputs.short }}
+    steps:
+      - name: Compare upstream HEAD with the last built release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REF="${{ inputs.ref }}"
+          if [ -z "$REF" ]; then REF=refs/heads/master; fi
+          SHA=$(git ls-remote "https://github.com/$UPSTREAM.git" "$REF" | cut -f1)
+          if [ -z "$SHA" ]; then echo "cannot resolve $REF in $UPSTREAM" >&2; exit 1; fi
+          SHORT=${SHA:0:7}
+          LAST=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""' 2>/dev/null || true)
+          echo "upstream $REF = $SHA (last built release: ${LAST:-none})"
+          if [ "$LAST" = "auto-$SHORT" ]; then
+            echo "already built, skipping"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: iamwavecut/ninfer-all
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Install CUDA ${{ env.CUDA_VERSION }}
+        env:
+          CUDA_PACKAGES: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
+        run: |
+          $short = ($env:CUDA_VERSION -split '\.')[0..1] -join '.'
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda.exe'
+          $url = "https://developer.download.nvidia.com/compute/cuda/$env:CUDA_VERSION/network_installers/cuda_$($env:CUDA_VERSION)_windows_x86_64_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $packages = ($env:CUDA_PACKAGES | ConvertFrom-Json) | ForEach-Object { "${_}_$short" }
+          $process = Start-Process $installer -ArgumentList (@('-s') + $packages) -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "CUDA installer failed ($($process.ExitCode))" }
+          $cuda = "${env:ProgramFiles}\NVIDIA GPU Computing Toolkit\CUDA\v$short"
+          foreach ($file in 'bin\nvcc.exe', 'include\cuda_runtime.h', 'include\crt\host_config.h', 'lib\x64\cublas.lib') {
+            if (-not (Test-Path -LiteralPath (Join-Path $cuda $file))) { throw "the CUDA install lacks $file" }
+          }
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+          "$cuda\bin" >> $env:GITHUB_PATH
+
+      - name: FFmpeg and Mbed TLS headers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $deps = Join-Path $env:RUNNER_TEMP 'deps'
+          $tree = Join-Path $deps 'installed\x64-windows'
+          New-Item -ItemType Directory -Force -Path $tree | Out-Null
+          $release, $asset = gh api 'repos/BtbN/FFmpeg-Builds/releases?per_page=10' --jq '[.[] | {tag_name, name: ([.assets[].name | select(test("^ffmpeg-n9\\.[0-9]+(-[0-9]+-g[0-9a-f]+)?-win64-lgpl-shared-9\\.[0-9]+\\.zip$"))] | sort | last)} | select(.name)][0] // empty | .tag_name, .name'
+          if ($LASTEXITCODE -ne 0 -or -not $asset) { throw 'no FFmpeg 9 build in the newest BtbN releases' }
+          gh release download $release --repo BtbN/FFmpeg-Builds --pattern $asset --output "$deps\ffmpeg.zip"
+          if ($LASTEXITCODE -ne 0) { throw "could not download $asset of $release" }
+          Expand-Archive -Path "$deps\ffmpeg.zip" -DestinationPath $deps
+          $ffmpeg = Get-ChildItem -Path $deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1
+          Copy-Item -Recurse -Path "$($ffmpeg.FullName)\include", "$($ffmpeg.FullName)\lib" -Destination $tree
+          foreach ($lib in 'avformat', 'avcodec', 'avutil', 'swscale') {
+            if (-not (Test-Path -LiteralPath "$tree\lib\$lib.lib")) { New-Item -ItemType File -Path "$tree\lib\$lib.lib" | Out-Null }
+          }
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --classic zlib:x64-windows zstd:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg could not install the HTTP codecs' }
+          $zlib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+          Copy-Item -Path "$zlib\include\zlib.h", "$zlib\include\zconf.h" -Destination "$tree\include"
+          New-Item -ItemType File -Force -Path "$tree\lib\z.lib" | Out-Null
+          cmake '-DNINFER_MEDIA_SOURCES_DIR=third_party/media-sources' '-DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS' -P cmake/FetchMediaSources.cmake
+          if ($LASTEXITCODE -ne 0) { throw 'could not fetch the Mbed TLS release' }
+          "VCPKG_ROOT=$deps" >> $env:GITHUB_ENV
+          "VCPKG_TARGET_TRIPLET=x64-windows" >> $env:GITHUB_ENV
+
+      - name: Visual Studio 2022 environment
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'no Visual Studio 2022 with the x64 toolset' }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $Matches[1] -notin 'VCPKG_ROOT', 'CUDA_PATH') {
+              "$($Matches[1])=$($Matches[2])" >> $env:GITHUB_ENV
+            }
+          }
+          python -m pip install -qq --disable-pip-version-check ninja
+
+      - name: Configure (sm_120a)
+        run: |
+          cl 2>&1 | Select-Object -First 1
+          nvcc --version | Select-Object -Last 2
+          cmake -S . -B build-120a -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_CUDA_ARCHITECTURES=120a" "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH\bin\nvcc.exe" `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_CXX_USE_RESPONSE_FILE_FOR_INCLUDES=OFF -DCMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES=OFF `
+            -DBUILD_TESTING=OFF -DNINFER_BUILD_APPS=ON -DNINFER_BUILD_BENCHMARKS=OFF `
+            "-DCMAKE_PREFIX_PATH=$env:VCPKG_ROOT\installed\x64-windows;$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+          if ($LASTEXITCODE -ne 0) { throw "configure failed ($LASTEXITCODE)" }
+
+      - name: Build ninfer-serve
+        run: |
+          cmake --build build-120a --target ninfer-serve --parallel
+          if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
+
+      - name: Package
+        run: |
+          $exe = Get-ChildItem -Recurse -Filter 'ninfer-serve.exe' build-120a | Select-Object -First 1
+          if (-not $exe) { throw 'ninfer-serve.exe not found' }
+          Compress-Archive -Path "$($exe.Directory)\*" -DestinationPath "ninfer-win-120a-${{ needs.check.outputs.short }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ninfer-win-120a-${{ needs.check.outputs.short }}
+          path: ninfer-win-120a-${{ needs.check.outputs.short }}.zip
+          retention-days: 90
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "auto-${{ needs.check.outputs.short }}" "ninfer-win-120a-${{ needs.check.outputs.short }}.zip" `
+            --title "NInfer auto-build ${{ needs.check.outputs.short }} (Win x64 sm_120a)" `
+            --notes "Built from iamwavecut/ninfer-all@${{ needs.check.outputs.sha }} on $(Get-Date -Format u). RTX 5070 / sm_120a, CUDA $env:CUDA_VERSION."
