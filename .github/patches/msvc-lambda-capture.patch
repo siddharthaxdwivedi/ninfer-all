@@ -1,0 +1,13 @@
+diff --git a/src/models/mistral5/experts_i8.cu b/src/models/mistral5/experts_i8.cu
+index 51a5d57..ed9938e 100644
+--- a/src/models/mistral5/experts_i8.cu
++++ b/src/models/mistral5/experts_i8.cu
+@@ -380,7 +380,7 @@ void i8_experts(const Layer& l, const void* const* table, int count, const int*
+     constexpr auto up       = i8_grouped_kernel<latent, width, true, 128>;
+     constexpr auto down     = i8_grouped_kernel<width, latent, false, 64>;
+     constexpr int up_bytes = i8_stage_bytes<128>(), down_bytes = i8_stage_bytes<64>();
+-    static const bool attributes = [] {
++    static const bool attributes = [=] {
+         CUDA_CHECK(cudaFuncSetAttribute(up, cudaFuncAttributeMaxDynamicSharedMemorySize, up_bytes));
+         CUDA_CHECK(
+             cudaFuncSetAttribute(down, cudaFuncAttributeMaxDynamicSharedMemorySize, down_bytes));
