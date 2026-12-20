@@ -127,7 +127,9 @@ jobs:
           $zlib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
           Copy-Item -Path "$zlib\include\zlib.h", "$zlib\include\zconf.h" -Destination "$tree\include"
           # The real import library: an empty placeholder links as a corrupt file (LNK1136).
-          Copy-Item "$zlib\lib\zlib.lib" "$tree\lib\zlib.lib"
+          $zl = Get-ChildItem "$zlib\lib\*.lib" | Where-Object Name -match '^(z|zlib|zlib1|zs)\.lib$' | Select-Object -First 1
+          if (-not $zl) { throw "no zlib import library in $zlib\lib" }
+          Copy-Item $zl.FullName "$tree\lib\zlib.lib"
           if (Test-Path "$zlib\bin\zlib1.dll") { Copy-Item "$zlib\bin\zlib1.dll" "$tree\bin" }
           cmake '-DNINFER_MEDIA_SOURCES_DIR=third_party/media-sources' '-DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS' -P cmake/FetchMediaSources.cmake
           if ($LASTEXITCODE -ne 0) { throw 'could not fetch the Mbed TLS release' }
