@@ -107,11 +107,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $deps = Join-Path $env:RUNNER_TEMP 'deps'
-          $tree = Join-Path $deps 'installed\x64-windows'
-          New-Item -ItemType Directory -Force -Path $tree | Out-Null
+          # Use the runner's real vcpkg tree as the triplet tree: zlib/zstd land there
+          # with whatever names the vcpkg ports use, and FFmpeg is laid on top.
+          $tree = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --classic zlib:x64-windows zstd:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg could not install the HTTP codecs' }
           $release, $asset = gh api 'repos/BtbN/FFmpeg-Builds/releases?per_page=10' --jq '[.[] | {tag_name, name: ([.assets[].name | select(test("^ffmpeg-n9\\.[0-9]+(-[0-9]+-g[0-9a-f]+)?-win64-lgpl-shared-9\\.[0-9]+\\.zip$"))] | sort | last)} | select(.name)][0] // empty | .tag_name, .name'
           if ($LASTEXITCODE -ne 0 -or -not $asset) { throw 'no FFmpeg 9 build in the newest BtbN releases' }
+          $deps = Join-Path $env:RUNNER_TEMP 'deps'
+          New-Item -ItemType Directory -Force -Path $deps | Out-Null
           gh release download $release --repo BtbN/FFmpeg-Builds --pattern $asset --output "$deps\ffmpeg.zip"
           if ($LASTEXITCODE -ne 0) { throw "could not download $asset of $release" }
           Expand-Archive -Path "$deps\ffmpeg.zip" -DestinationPath $deps
@@ -122,18 +126,9 @@ jobs:
           foreach ($lib in 'avformat', 'avcodec', 'avutil', 'swscale') {
             if (-not (Test-Path -LiteralPath "$tree\lib\$lib.lib")) { New-Item -ItemType File -Path "$tree\lib\$lib.lib" | Out-Null }
           }
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --classic zlib:x64-windows zstd:x64-windows
-          if ($LASTEXITCODE -ne 0) { throw 'vcpkg could not install the HTTP codecs' }
-          $zlib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
-          Copy-Item -Path "$zlib\include\zlib.h", "$zlib\include\zconf.h" -Destination "$tree\include"
-          # The real import library: an empty placeholder links as a corrupt file (LNK1136).
-          $zl = Get-ChildItem "$zlib\lib\*.lib" | Where-Object Name -match '^(z|zlib|zlib1|zs)\.lib$' | Select-Object -First 1
-          if (-not $zl) { throw "no zlib import library in $zlib\lib" }
-          Copy-Item $zl.FullName "$tree\lib\zlib.lib"
-          if (Test-Path "$zlib\bin\zlib1.dll") { Copy-Item "$zlib\bin\zlib1.dll" "$tree\bin" }
           cmake '-DNINFER_MEDIA_SOURCES_DIR=third_party/media-sources' '-DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS' -P cmake/FetchMediaSources.cmake
           if ($LASTEXITCODE -ne 0) { throw 'could not fetch the Mbed TLS release' }
-          "VCPKG_ROOT=$deps" >> $env:GITHUB_ENV
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
           "VCPKG_TARGET_TRIPLET=x64-windows" >> $env:GITHUB_ENV
 
       - name: Visual Studio 2022 environment
