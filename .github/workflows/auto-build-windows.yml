@@ -121,7 +121,10 @@ jobs:
           Expand-Archive -Path "$deps\ffmpeg.zip" -DestinationPath $deps
           $ffmpeg = Get-ChildItem -Path $deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1
           New-Item -ItemType Directory -Force -Path "$tree\bin" | Out-Null
-          Copy-Item -Recurse -Path "$($ffmpeg.FullName)\include", "$($ffmpeg.FullName)\lib" -Destination $tree
+          # Merge into the existing triplet tree: copying the directories themselves fails
+          # once vcpkg has already created include/ and lib/.
+          Copy-Item -Recurse -Path "$($ffmpeg.FullName)\include\*" -Destination "$tree\include"
+          Copy-Item -Path "$($ffmpeg.FullName)\lib\*" -Destination "$tree\lib"
           Copy-Item "$($ffmpeg.FullName)\bin\*.dll" "$tree\bin"
           foreach ($lib in 'avformat', 'avcodec', 'avutil', 'swscale') {
             if (-not (Test-Path -LiteralPath "$tree\lib\$lib.lib")) { New-Item -ItemType File -Path "$tree\lib\$lib.lib" | Out-Null }
