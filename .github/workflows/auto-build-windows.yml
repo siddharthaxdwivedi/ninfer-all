@@ -116,7 +116,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "could not download $asset of $release" }
           Expand-Archive -Path "$deps\ffmpeg.zip" -DestinationPath $deps
           $ffmpeg = Get-ChildItem -Path $deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path "$tree\bin" | Out-Null
           Copy-Item -Recurse -Path "$($ffmpeg.FullName)\include", "$($ffmpeg.FullName)\lib" -Destination $tree
+          Copy-Item "$($ffmpeg.FullName)\bin\*.dll" "$tree\bin"
           foreach ($lib in 'avformat', 'avcodec', 'avutil', 'swscale') {
             if (-not (Test-Path -LiteralPath "$tree\lib\$lib.lib")) { New-Item -ItemType File -Path "$tree\lib\$lib.lib" | Out-Null }
           }
@@ -124,7 +126,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg could not install the HTTP codecs' }
           $zlib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
           Copy-Item -Path "$zlib\include\zlib.h", "$zlib\include\zconf.h" -Destination "$tree\include"
-          New-Item -ItemType File -Force -Path "$tree\lib\z.lib" | Out-Null
+          # The real import library: an empty placeholder links as a corrupt file (LNK1136).
+          Copy-Item "$zlib\lib\zlib.lib" "$tree\lib\zlib.lib"
+          if (Test-Path "$zlib\bin\zlib1.dll") { Copy-Item "$zlib\bin\zlib1.dll" "$tree\bin" }
           cmake '-DNINFER_MEDIA_SOURCES_DIR=third_party/media-sources' '-DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS' -P cmake/FetchMediaSources.cmake
           if ($LASTEXITCODE -ne 0) { throw 'could not fetch the Mbed TLS release' }
           "VCPKG_ROOT=$deps" >> $env:GITHUB_ENV
