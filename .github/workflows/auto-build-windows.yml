@@ -12,6 +12,10 @@ on:
       ref:
         description: 'Upstream ref to build (empty = master)'
         default: ''
+      force:
+        description: 'Rebuild even if this commit already has a release'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -44,7 +48,7 @@ jobs:
           SHORT=${SHA:0:7}
           LAST=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""' 2>/dev/null || true)
           echo "upstream $REF = $SHA (last built release: ${LAST:-none})"
-          if [ "$LAST" = "auto-$SHORT" ]; then
+          if [ "${{ inputs.force }}" != "true" ] && [ "$LAST" = "auto-$SHORT" ]; then
             echo "already built, skipping"
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
@@ -84,6 +88,20 @@ jobs:
           git log --oneline -1
           git diff --stat
           "built_sha=$(git rev-parse --short HEAD)" >> $env:GITHUB_OUTPUT
+
+      - name: Cache CUDA toolkit
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA
+          key: cuda-win-${{ env.CUDA_VERSION }}-v1
+
+      - name: Cache build tree
+        uses: actions/cache@v4
+        with:
+          path: build-120a
+          key: ninfer-build-${{ needs.check.outputs.sha }}-v1
+          restore-keys: |
+            ninfer-build-
 
       - name: Install CUDA ${{ env.CUDA_VERSION }}
         env:
@@ -181,7 +199,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "auto-${{ steps.sync.outputs.built_sha }}" "ninfer-win-120a-${{ steps.sync.outputs.built_sha }}.zip" `
-            --repo "$env:GITHUB_REPOSITORY" `
-            --title "NInfer auto-build ${{ steps.sync.outputs.built_sha }} (Win x64 sm_120a)" `
-            --notes "Built from iamwavecut/ninfer-all@${{ steps.sync.outputs.built_sha }} on $(Get-Date -Format u). RTX 5070 / sm_120a, CUDA $env:CUDA_VERSION."
+          $tag = "auto-${{ steps.sync.outputs.built_sha }}"
+          gh release view $tag --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "release $tag already exists, nothing to publish"
+          } else {
+            gh release create $tag "ninfer-win-120a-${{ steps.sync.outputs.built_sha }}.zip" `
+              --repo "$env:GITHUB_REPOSITORY" `
+              --title "NInfer auto-build ${{ steps.sync.outputs.built_sha }} (Win x64 sm_120a)" `
+              --notes "Built from iamwavecut/ninfer-all@${{ steps.sync.outputs.built_sha }} on $(Get-Date -Format u). RTX 5070 / sm_120a, CUDA $env:CUDA_VERSION."
+          }
