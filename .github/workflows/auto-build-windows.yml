@@ -121,10 +121,12 @@ jobs:
           Expand-Archive -Path "$deps\ffmpeg.zip" -DestinationPath $deps
           $ffmpeg = Get-ChildItem -Path $deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1
           New-Item -ItemType Directory -Force -Path "$tree\bin" | Out-Null
-          # Merge into the existing triplet tree: copying the directories themselves fails
-          # once vcpkg has already created include/ and lib/.
-          Copy-Item -Recurse -Path "$($ffmpeg.FullName)\include\*" -Destination "$tree\include"
-          Copy-Item -Path "$($ffmpeg.FullName)\lib\*" -Destination "$tree\lib"
+          # Merge into the existing triplet tree: Copy-Item refuses to merge directories
+          # vcpkg already created (pkgconfig), robocopy merges happily (exit < 8 is success).
+          robocopy "$($ffmpeg.FullName)\include" "$tree\include" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy include failed ($LASTEXITCODE)" }
+          robocopy "$($ffmpeg.FullName)\lib" "$tree\lib" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy lib failed ($LASTEXITCODE)" }
           Copy-Item "$($ffmpeg.FullName)\bin\*.dll" "$tree\bin"
           foreach ($lib in 'avformat', 'avcodec', 'avutil', 'swscale') {
             if (-not (Test-Path -LiteralPath "$tree\lib\$lib.lib")) { New-Item -ItemType File -Path "$tree\lib\$lib.lib" | Out-Null }
