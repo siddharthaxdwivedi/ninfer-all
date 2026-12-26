@@ -96,12 +96,57 @@ jobs:
           key: cuda-win-${{ env.CUDA_VERSION }}-v1
 
       - name: Cache build tree
+        id: buildcache
         uses: actions/cache@v4
         with:
           path: build-120a
           key: ninfer-build-${{ needs.check.outputs.sha }}-v1
           restore-keys: |
             ninfer-build-
+
+      # The restored object files keep the mtimes they were compiled with, but git
+      # writes every source fresh, so ninja sees all ~1400 targets as stale. Back-date
+      # every source, then re-date only the files that actually changed since the cached
+      # commit: those rebuild, everything else is reused.
+      - name: Re-age sources for the restored build tree
+        env:
+          RESTORED_KEY: ${{ steps.buildcache.outputs.cache-matched-key }}
+        run: |
+          if (-not $env:RESTORED_KEY -or $env:RESTORED_KEY -notmatch '^ninfer-build-([0-9a-f]{40})-v\d+$') {
+            Write-Host "no usable restored cache key ('$env:RESTORED_KEY') - leaving mtimes alone"
+            exit 0
+          }
+          $prev = $Matches[1]
+          $cur = (git rev-parse HEAD).Trim()
+          if ($prev -ne $cur) {
+            git fetch --quiet --depth=1 "https://github.com/$env:UPSTREAM.git" $prev
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "cannot fetch cached commit $prev - leaving mtimes alone"
+              exit 0
+            }
+          }
+          $changed = New-Object 'System.Collections.Generic.HashSet[string]'
+          if ($prev -ne $cur) {
+            git diff --name-only $prev HEAD | ForEach-Object { if ($_) { [void]$changed.Add($_.Trim()) } }
+          }
+          # files the local patch step changed on top of HEAD
+          git diff --name-only HEAD | ForEach-Object { if ($_) { [void]$changed.Add($_.Trim()) } }
+          $old = [datetime]'2020-01-01'
+          $repo = (Get-Location).Path
+          $aged = 0
+          Get-ChildItem -Recurse -File -Force -Path $repo |
+            Where-Object { $_.FullName -notlike "$repo\.git\*" -and $_.FullName -notlike "$repo\build-120a\*" } |
+            ForEach-Object { $_.LastWriteTimeUtc = $old; $aged++ }
+          $now = (Get-Date).ToUniversalTime()
+          $rebuilt = 0
+          foreach ($rel in $changed) {
+            $p = Join-Path $repo ($rel -replace '/', '\')
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+              (Get-Item -LiteralPath $p).LastWriteTimeUtc = $now
+              $rebuilt++
+            }
+          }
+          Write-Host "aged $aged files; $rebuilt changed since $($prev.Substring(0,7)) -> $($cur.Substring(0,7))"
 
       - name: Install CUDA ${{ env.CUDA_VERSION }}
         env:
