@@ -97,7 +97,7 @@ jobs:
 
       - name: Cache build tree
         id: buildcache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: build-120a
           key: ninfer-build-${{ needs.check.outputs.sha }}-v1
@@ -227,6 +227,16 @@ jobs:
         run: |
           cmake --build build-120a --target ninfer-serve --parallel
           if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
+
+      # actions/cache/restore is split from save so the restore step exposes
+      # cache-matched-key; that key is what tells the re-age step which commit the
+      # restored objects were built from.
+      - name: Save build tree cache
+        if: success() && steps.buildcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build-120a
+          key: ninfer-build-${{ needs.check.outputs.sha }}-v1
 
       - name: Package
         run: |
