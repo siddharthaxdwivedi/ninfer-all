@@ -1,0 +1,156 @@
+name: Auto-build NInfer Linux (RTX 5070, sm_120a)
+
+# Watches iamwavecut/ninfer-all master. When a new commit lands, builds
+# ninfer-serve for sm_120a (RTX 50-series / 5070) on a Linux runner and
+# publishes it as a release tagged auto-linux-<short-sha>.
+# CUDA 13.4: sm_120a needs >=13.1 and 13.2.0/13.2.1 miscompile the IQ kernels;
+# 13.4.3 is on the known-good list.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Upstream ref to build (empty = master)'
+        default: ''
+      force:
+        description: 'Rebuild even if this commit already has a release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-build-linux-120a
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: iamwavecut/ninfer-all
+  CUDA_MINOR: '13.4'
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      sha: ${{ steps.check.outputs.sha }}
+      short: ${{ steps.check.outputs.short }}
+    steps:
+      - name: Compare upstream HEAD with the last built release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REF="${{ inputs.ref }}"
+          if [ -z "$REF" ]; then REF=refs/heads/master; fi
+          SHA=$(git ls-remote "https://github.com/$UPSTREAM.git" "$REF" | cut -f1)
+          if [ -z "$SHA" ]; then echo "cannot resolve $REF in $UPSTREAM" >&2; exit 1; fi
+          SHORT=${SHA:0:7}
+          echo "upstream $REF = $SHA"
+          TAG="auto-linux-$SHORT"
+          if [ "${{ inputs.force }}" != "true" ] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG already exists, skipping"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Sync to upstream and apply local patches
+        id: sync
+        env:
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          patches="$RUNNER_TEMP/patches"
+          mkdir -p "$patches"
+          if [ -d .github/patches ]; then cp .github/patches/*.patch "$patches/" 2>/dev/null || true; fi
+          git fetch --quiet --depth=1 "https://github.com/$UPSTREAM.git" "$SHA" \
+            || git fetch --quiet --depth=1 "https://github.com/$UPSTREAM.git" master
+          git reset --hard FETCH_HEAD
+          for p in "$patches"/*.patch; do
+            [ -e "$p" ] || continue
+            echo "applying $(basename "$p")"
+            git apply --verbose "$p" || { echo "patch $(basename "$p") did not apply" >&2; exit 1; }
+          done
+          git log --oneline -1
+          echo "built_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ninfer-linux-ccache-${{ needs.check.outputs.short }}
+          restore-keys: |
+            ninfer-linux-ccache-
+
+      - name: Install CUDA ${{ env.CUDA_MINOR }} and build tools
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends ninja-build ccache \
+            cuda-nvcc-${{ env.CUDA_MINOR }} cuda-cudart-dev-${{ env.CUDA_MINOR }} \
+            libcublas-dev-${{ env.CUDA_MINOR }} cuda-crt-${{ env.CUDA_MINOR }} \
+            cuda-cccl-${{ env.CUDA_MINOR }} cuda-nvrtc-dev-${{ env.CUDA_MINOR }} \
+            cuda-cuobjdump-${{ env.CUDA_MINOR }}
+          cuda_dir="/usr/local/cuda-${{ env.CUDA_MINOR }}"
+          echo "$cuda_dir/lib64" | sudo tee /etc/ld.so.conf.d/cuda.conf >/dev/null
+          sudo ldconfig
+          echo "$cuda_dir/bin" >> "$GITHUB_PATH"
+          echo "CUDA_PATH=$cuda_dir" >> "$GITHUB_ENV"
+          echo "NINFER_CUDA_PATH=$cuda_dir" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          ccache --set-config=max_size=800M || true
+
+      - name: Configure (sm_120a)
+        run: |
+          nvcc --version | tail -2
+          NINFER_CUDA_ARCH=120a NINFER_TESTS=OFF NINFER_MULTICALL=OFF \
+            scripts/build-native.sh configure
+
+      - name: Build ninfer-serve
+        run: |
+          scripts/build-native.sh target ninfer-serve
+
+      - name: Package
+        run: |
+          exe=$(find build-native -type f -name ninfer-serve | head -1)
+          if [ -z "$exe" ]; then echo "ninfer-serve not found" >&2; exit 1; fi
+          mkdir -p pkg
+          cp "$exe" pkg/ninfer-serve
+          # bundle non-system shared libs the binary needs (CUDA runtime etc.)
+          ldd "$exe" | awk '{ for (i=1; i<=NF; i++) if ($i ~ /^\//) print $i }' | while read -r lib; do
+            case "$lib" in
+              /lib/x86_64-linux-gnu/*|/lib64/*|/usr/lib/x86_64-linux-gnu/*) continue ;;
+            esac
+            cp -L "$lib" pkg/ 2>/dev/null || true
+          done
+          tar -czf "ninfer-linux-120a-${{ steps.sync.outputs.built_sha }}.tar.gz" -C pkg .
+          ls -la "ninfer-linux-120a-${{ steps.sync.outputs.built_sha }}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ninfer-linux-120a-${{ steps.sync.outputs.built_sha }}
+          path: ninfer-linux-120a-${{ steps.sync.outputs.built_sha }}.tar.gz
+          retention-days: 90
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="auto-linux-${{ steps.sync.outputs.built_sha }}"
+          gh release create "$tag" "ninfer-linux-120a-${{ steps.sync.outputs.built_sha }}.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "NInfer auto-build ${{ steps.sync.outputs.built_sha }} (Linux x64 sm_120a)" \
+            --notes "Built from $UPSTREAM@${{ needs.check.outputs.sha }}. Linux x64, sm_120a (RTX 5070), CUDA ${{ env.CUDA_MINOR }}. Runtime-dispatched AVX-512 CPU expert kernels."
