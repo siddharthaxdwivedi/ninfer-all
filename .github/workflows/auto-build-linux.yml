@@ -106,7 +106,7 @@ jobs:
             cuda-nvcc-${{ env.CUDA_MINOR }} cuda-cudart-dev-${{ env.CUDA_MINOR }} \
             libcublas-dev-${{ env.CUDA_MINOR }} cuda-crt-${{ env.CUDA_MINOR }} \
             cuda-cccl-${{ env.CUDA_MINOR }} cuda-nvrtc-dev-${{ env.CUDA_MINOR }} \
-            cuda-cuobjdump-${{ env.CUDA_MINOR }}
+            cuda-cuobjdump-${{ env.CUDA_MINOR }} cuda-nvtx-${{ env.CUDA_MINOR }}
           cuda_dir="/usr/local/cuda-${{ env.CUDA_MINOR }}"
           echo "$cuda_dir/lib64" | sudo tee /etc/ld.so.conf.d/cuda.conf >/dev/null
           sudo ldconfig
