@@ -99,7 +99,10 @@ jobs:
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -q
+          # meson/nasm/pkg-config/zlib: ninfer compiles FFmpeg + dav1d from the pinned
+          # release at configure time (cmake/NinferFFmpeg.cmake), so the host tools must exist.
           sudo apt-get install -y --no-install-recommends ninja-build ccache \
+            meson nasm pkg-config make zlib1g-dev \
             cuda-nvcc-${{ env.CUDA_MINOR }} cuda-cudart-dev-${{ env.CUDA_MINOR }} \
             libcublas-dev-${{ env.CUDA_MINOR }} cuda-crt-${{ env.CUDA_MINOR }} \
             cuda-cccl-${{ env.CUDA_MINOR }} cuda-nvrtc-dev-${{ env.CUDA_MINOR }} \
